@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# go-vless 服务器一键安装脚本 (Linux + systemd)
-# One-click installer for go-vless (Linux + systemd).
+# go-vless 服务器一键安装脚本 (Linux + systemd/OpenRC)
+# One-click installer for go-vless (Linux + systemd/OpenRC).
+#
+# 自动识别 init 系统: systemd 或 OpenRC (Alpine 默认). OpenRC 下服务脚本
+# 写到 /etc/init.d/go-vless, 用 rc-service/rc-update 管理, 日志见
+# /var/log/go-vless.log 与 /var/log/go-vless.err.
+# Alpine 需先装 bash/curl (apk add bash curl); 精简容器无 OpenRC 时请用
+# --runtime docker (或先 apk add openrc).
 #
 # 提示信息语言 / Message language: LC_ALL/LANG 以 zh 开头即中文, 否则英文;
 # starts with zh = Chinese, otherwise English. GO_VLESS_LANG=zh|en 可强制指定.
@@ -29,6 +35,11 @@ IMAGE="ghcr.io/$(printf "%s" "$REPO" | tr '[:upper:]' '[:lower:]')"
 BIN="/usr/local/bin/go-vless"
 ENV_FILE="/etc/go-vless.env"
 UNIT="/etc/systemd/system/go-vless.service"
+RC_SERVICE="/etc/init.d/go-vless"
+RC_LOG="/var/log/go-vless.log"
+RC_ERR="/var/log/go-vless.err"
+# need_root 里探测并缓存: systemd | openrc
+INIT_SYSTEM=""
 COMPOSE_DIR="${COMPOSE_DIR:-/opt/go-vless}"
 # 安装脚本自身存档: 装完/升级后可直接 sudo go-vless-install.sh [update|uninstall]
 INSTALLER_DEST="/usr/local/bin/go-vless-install.sh"
@@ -62,6 +73,9 @@ T() {
     reg_bad_format) zh="REGISTER 格式错误，应为 服务端地址:节点id:config_key"; en="bad REGISTER format, want server-url:node-id:config_key" ;;
     need_root) zh="请用 root 运行 (sudo bash)"; en="please run as root (sudo bash)" ;;
     missing_dep) zh="缺少依赖: %s"; en="missing dependency: %s" ;;
+    init_missing) zh="未检测到 systemd 或 OpenRC，无法注册系统服务（Alpine 可先 apk add openrc，容器环境请用 --runtime docker）"; en="neither systemd nor OpenRC found; install openrc (Alpine: apk add openrc) or use --runtime docker" ;;
+    init_required) zh="当前系统没有 systemd/OpenRC，不能用二进制模式；请改用 --runtime docker"; en="no systemd/OpenRC on this host; binary mode unavailable, use --runtime docker" ;;
+    service_written) zh="服务已生成: %s"; en="service written: %s" ;;
     latest_fail) zh="获取最新版本失败"; en="failed to resolve latest release" ;;
     latest_hint) zh="可手动指定版本重试，如：sudo ./install.sh update v0.1.1"; en="retry with an explicit version, e.g.: sudo ./install.sh update v0.1.1" ;;
     bad_arch) zh="不支持的架构: %s"; en="unsupported architecture: %s" ;;
@@ -80,7 +94,7 @@ T() {
     env_missing) zh="配置不存在 (%s), 先执行安装"; en="config not found (%s), install first" ;;
     env_lost) zh="配置丢失 (%s), 先执行安装"; en="config lost (%s), install first" ;;
     not_installed) zh="尚未安装, 先执行安装"; en="not installed yet, install first" ;;
-    uninstalled) zh="已卸载 (二进制/unit/容器/配置已删除，配置曾在 %s)"; en="uninstalled (binary/unit/container/config removed, config was %s)" ;;
+    uninstalled) zh="已卸载 (二进制/服务定义/容器/配置已删除，配置曾在 %s)"; en="uninstalled (binary/service definition/container/config removed, config was %s)" ;;
     usage) zh="用法: %s [--register <服务端地址:节点id:config_key>] [--tunnel 0|1] [--runtime binary|docker] [--ssl-domain <域名>] [install|update|uninstall] [version]"; en="usage: %s [--register <server-url:node-id:config_key>] [--tunnel 0|1] [--runtime binary|docker] [--ssl-domain <domain>] [install|update|uninstall] [version]" ;;
     mode) zh="运行模式:   %s"; en="Runtime:     %s" ;;
     dash_none) zh="未配置 (仅本地运行，不向 dashboard 注册)"; en="not set (local only, no dashboard registration)" ;;
@@ -275,19 +289,63 @@ if [ -n "${REGISTER:-}" ]; then
   unset _reg
 fi
 
+# 命令探测: 兼容 /sbin 不在 PATH 的精简环境 (root 通常包含).
+has_cmd() {
+  command -v "$1" >/dev/null 2>&1 && return 0
+  [ -x "/sbin/$1" ] || [ -x "/usr/sbin/$1" ] || [ -x "/bin/$1" ] || [ -x "/usr/bin/$1" ]
+}
+
+# 探测 init 系统: 运行中的 systemd 优先, 其次 OpenRC (Alpine),
+# 最后回退到已安装的 systemctl (chroot/容器里只装了 systemd 的情况).
+detect_init() {
+  if [ -d /run/systemd/system ] && has_cmd systemctl; then
+    printf "systemd"
+  elif has_cmd rc-service && has_cmd rc-update; then
+    printf "openrc"
+  elif has_cmd systemctl; then
+    printf "systemd"
+  else
+    printf "none"
+  fi
+}
+
 need_root() {
   if [ "$(id -u)" -ne 0 ]; then
     T need_root >&2
     echo >&2
     exit 1
   fi
-  for c in curl tar sha256sum systemctl; do
-    command -v "$c" >/dev/null 2>&1 || {
+  local c
+  for c in curl tar sha256sum; do
+    has_cmd "$c" || {
       T missing_dep "$c" >&2
       echo >&2
       exit 1
     }
   done
+  INIT_SYSTEM="$(detect_init)"
+  case "$INIT_SYSTEM" in
+    systemd)
+      has_cmd systemctl || {
+        T missing_dep systemctl >&2
+        echo >&2
+        exit 1
+      }
+      ;;
+    openrc)
+      for c in rc-service rc-update openrc-run; do
+        has_cmd "$c" || {
+          T missing_dep "$c" >&2
+          echo >&2
+          exit 1
+        }
+      done
+      ;;
+    *)
+      # 无 init (如 alpine 容器): 只允许 Docker 模式, 由 ask_runtime 拦截.
+      INIT_SYSTEM="none"
+      ;;
+  esac
 }
 
 # 最新 release tag: 先调 GitHub API, 被限流/403 时改走 releases/latest
@@ -415,7 +473,7 @@ current_mode() {
     printf "docker"
     return
   }
-  { [ -f "$UNIT" ] || [ -x "$BIN" ]; } && {
+  { [ -f "$UNIT" ] || [ -f "$RC_SERVICE" ] || [ -x "$BIN" ]; } && {
     printf "binary"
     return
   }
@@ -435,6 +493,11 @@ ask_runtime() {
       return
       ;;
     binary | systemd)
+      if [ "$INIT_SYSTEM" = "none" ]; then
+        T init_required >&2
+        echo >&2
+        exit 1
+      fi
       printf "binary"
       return
       ;;
@@ -446,6 +509,16 @@ ask_runtime() {
       exit 1
       ;;
   esac
+  # 无 init 时二进制模式无法常驻, 只能用 Docker (容器里很常见).
+  if [ "$INIT_SYSTEM" = "none" ]; then
+    if docker_available; then
+      printf "docker"
+      return
+    fi
+    T init_missing >&2
+    echo >&2
+    exit 1
+  fi
   if ! docker_available; then
     if [ "$cur" = "docker" ]; then printf "docker"; else printf "binary"; fi
     return
@@ -519,9 +592,20 @@ compose_up() {
 }
 
 # Docker 宿主机开机自启 (daemon 不随开机启动的话, 重启后容器不会回来).
-# need_root 已保证 systemctl 存在；失败不中断安装.
+# need_root 已保证对应 init 命令存在；失败不中断安装.
 ensure_docker_boot() {
-  if systemctl enable docker containerd >/dev/null 2>&1; then
+  local ok=""
+  case "$INIT_SYSTEM" in
+    systemd)
+      systemctl enable docker containerd >/dev/null 2>&1 && ok="1"
+      ;;
+    openrc)
+      rc-update add docker default >/dev/null 2>&1 && ok="1"
+      [ -f /etc/init.d/containerd ] &&
+        rc-update add containerd default >/dev/null 2>&1 && ok="1"
+      ;;
+  esac
+  if [ -n "$ok" ]; then
     T docker_boot
     echo
   fi
@@ -625,7 +709,7 @@ write_env() {
   collect_register
   collect_ssl_domain
   cat >"$ENV_FILE" <<EOF
-# go-vless 配置 (install.sh 生成, 手改后 systemctl restart go-vless 生效)
+# go-vless 配置 (install.sh 生成, 手改后重启 go-vless 服务生效)
 UUID=${UUID:-$(cat /proc/sys/kernel/random/uuid)}
 PORT=${PORT:-8080}
 TUNNEL=$tunnel
@@ -652,12 +736,12 @@ upsert_env() {  local k="$1" v="$2" f="$3" esc
   fi
 }
 
-# 停掉一切 go-vless 足迹: systemd 服务、compose 栈、前台残留进程.
+# 停掉一切 go-vless 足迹: 系统服务 (systemd/OpenRC)、compose 栈、前台残留进程.
 # 重装/卸载前调用, 避免端口占用与新旧版本混跑.
 stop_all() {
   T stopping
   echo
-  systemctl stop go-vless 2>/dev/null || true
+  svc_stop
   compose_down >/dev/null 2>&1 || true
   if command -v pkill >/dev/null 2>&1; then
     pkill -x go-vless 2>/dev/null || true
@@ -671,6 +755,7 @@ confirm_reinstall() {
   local found=""
   [ -x "$BIN" ] && found="binary"
   [ -f "$UNIT" ] && found="${found:+$found, }systemd"
+  [ -f "$RC_SERVICE" ] && found="${found:+$found, }openrc"
   [ -f "$COMPOSE_DIR/docker-compose.yml" ] && found="${found:+$found, }docker"
   [ -n "$found" ] || return 0
   local ans=""
@@ -739,6 +824,68 @@ apply_register() {
   echo
 }
 
+# ---- 服务管理: systemd 与 OpenRC 统一入口 ----
+# INIT_SYSTEM 由 need_root 设置, 以下函数只在 need_root 之后调用.
+svc_stop() {
+  case "$INIT_SYSTEM" in
+    systemd) systemctl stop go-vless 2>/dev/null || true ;;
+    openrc) rc-service go-vless stop 2>/dev/null || true ;;
+  esac
+}
+
+svc_disable() {
+  case "$INIT_SYSTEM" in
+    systemd) systemctl disable go-vless 2>/dev/null || true ;;
+    openrc) rc-update del go-vless default 2>/dev/null || true ;;
+  esac
+}
+
+# 停止并取消开机自启 (切换运行模式/卸载时用).
+svc_disable_now() {
+  svc_disable
+  svc_stop
+}
+
+svc_enable_start() {
+  case "$INIT_SYSTEM" in
+    systemd) systemctl enable --now go-vless ;;
+    openrc) rc-update add go-vless default && rc-service go-vless start ;;
+  esac
+}
+
+svc_restart() {
+  case "$INIT_SYSTEM" in
+    systemd) systemctl restart go-vless ;;
+    openrc) rc-service go-vless restart ;;
+  esac
+}
+
+# systemd 改 unit 后需要 daemon-reload; OpenRC 无此步骤.
+svc_reload() {
+  case "$INIT_SYSTEM" in
+    systemd) systemctl daemon-reload ;;
+  esac
+}
+
+svc_status() {
+  case "$INIT_SYSTEM" in
+    systemd) systemctl --no-pager --full status go-vless 2>/dev/null | head -12 || true ;;
+    openrc) rc-service go-vless status 2>/dev/null | head -12 || true ;;
+  esac
+}
+
+# 删除服务定义文件 (systemd unit / OpenRC init 脚本).
+svc_remove() {
+  rm -f "$UNIT" "$RC_SERVICE"
+}
+
+svc_write() {
+  case "$INIT_SYSTEM" in
+    systemd) write_unit ;;
+    openrc) write_openrc ;;
+  esac
+}
+
 write_unit() {
   cat >"$UNIT" <<EOF
 [Unit]
@@ -760,6 +907,43 @@ EOF
   systemctl daemon-reload
 }
 
+# OpenRC (Alpine) 服务脚本: supervise-daemon 负责拉起与崩溃重启
+# (对应 systemd 的 Restart=always), 输出与 systemd 的 journal 等价落在
+# /var/log/go-vless.log 和 /var/log/go-vless.err.
+# 配置从 /etc/go-vless.env 载入, 与 systemd 的 EnvironmentFile 等价.
+write_openrc() {
+  : >>"$RC_LOG"
+  : >>"$RC_ERR"
+  chmod 0640 "$RC_LOG" "$RC_ERR" 2>/dev/null || true
+  cat >"$RC_SERVICE" <<EOF
+#!/sbin/openrc-run
+
+description="go-vless VLESS over WebSocket server"
+supervisor="supervise-daemon"
+command="$BIN"
+pidfile="/run/go-vless.pid"
+respawn_delay=3
+respawn_max=0
+output_log="$RC_LOG"
+error_log="$RC_ERR"
+
+# 与 systemd 的 EnvironmentFile 等价: 载入 KEY=value 配置
+if [ -r "$ENV_FILE" ]; then
+  set -a
+  . "$ENV_FILE"
+  set +a
+fi
+
+depend() {
+  need net
+  after firewall
+}
+EOF
+  chmod 0755 "$RC_SERVICE"
+  T service_written "$RC_SERVICE"
+  echo
+}
+
 show_info() {
   local mode="${1:-binary}"
   # shellcheck disable=SC1090
@@ -768,7 +952,7 @@ show_info() {
   if [ "$mode" = "docker" ]; then
     (cd "$COMPOSE_DIR" && $(compose_bin 2>/dev/null || echo "docker compose") ps 2>/dev/null) || true
   else
-    systemctl --no-pager --full status go-vless 2>/dev/null | head -12 || true
+    svc_status
   fi
   echo "----------------------------------------"
   T mode "$mode"
@@ -804,6 +988,11 @@ show_info() {
     echo
     T info_logs "docker logs -f go-vless"
     echo
+  elif [ "$INIT_SYSTEM" = "openrc" ]; then
+    T info_ctl "rc-service go-vless [start|stop|restart|status]"
+    echo
+    T info_logs "tail -f $RC_LOG $RC_ERR"
+    echo
   else
     T info_ctl "systemctl [start|stop|restart|status] go-vless"
     echo
@@ -833,9 +1022,9 @@ do_install() {
   save_installer
   if [ "$mode" = "docker" ]; then
     # 切到 docker: 停掉二进制服务 (如有)
-    systemctl disable --now go-vless 2>/dev/null || true
-    rm -f "$UNIT"
-    systemctl daemon-reload 2>/dev/null || true
+    svc_disable_now
+    svc_remove
+    svc_reload 2>/dev/null || true
     # shellcheck disable=SC1090
     . "$ENV_FILE"
     write_compose "$ver" "${PORT:-8080}"
@@ -847,8 +1036,8 @@ do_install() {
     compose_down
     rm -rf "$COMPOSE_DIR"
     install_bin "$ver"
-    write_unit
-    systemctl enable --now go-vless
+    svc_write
+    svc_enable_start
     sleep 2
     show_info binary
   fi
@@ -884,9 +1073,14 @@ do_update() {
     sleep 3
     show_info docker
   elif [ -x "$BIN" ]; then
+    [ "$INIT_SYSTEM" != "none" ] || {
+      T init_required >&2
+      echo >&2
+      exit 1
+    }
     install_bin "$ver"
-    systemctl daemon-reload
-    systemctl restart go-vless
+    svc_reload
+    svc_restart
     sleep 2
     show_info binary
   else
@@ -899,11 +1093,12 @@ do_update() {
 do_uninstall() {
   need_root
   stop_all
-  systemctl disable go-vless 2>/dev/null || true
+  svc_disable
   compose_down
   rm -rf "$COMPOSE_DIR"
-  rm -f "$UNIT" "$BIN" "$ENV_FILE"
-  systemctl daemon-reload
+  svc_remove
+  rm -f "$BIN" "$ENV_FILE"
+  svc_reload
   T uninstalled "$ENV_FILE"
   echo
 }

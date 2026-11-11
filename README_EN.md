@@ -36,6 +36,8 @@ Pin a version with `IMAGE_TAG=0.1`, change the port with `HOST_PORT=9090`, view 
 curl -fsSL https://raw.githubusercontent.com/Atticus6/go-vless/main/install.sh | sudo bash
 ```
 
+Detects systemd or OpenRC (Alpine) automatically; on Alpine install bash/curl first (`apk add bash curl`). Service logs go to `/var/log/go-vless.log`.
+
 It asks direct install (default) vs Docker and whether to enable the tunnel. Note: in pipe mode, actions need `-s --` (otherwise `bash` treats the action as a file name):
 
 ```bash

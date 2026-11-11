@@ -36,6 +36,8 @@ UUID=<你的uuid> CONFIG_KEY=<管理密钥> docker compose up -d
 curl -fsSL https://raw.githubusercontent.com/Atticus6/go-vless/main/install.sh | sudo bash
 ```
 
+自动识别 systemd 和 OpenRC（Alpine）；Alpine 需先 `apk add bash curl`，服务日志在 `/var/log/go-vless.log`。
+
 按提示选直装（默认）还是 Docker、开不开隧道。注意管道模式传动作要加 `-s --`（否则 `bash` 会把动作当文件名）：
 
 ```bash
